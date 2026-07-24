@@ -138,6 +138,13 @@ services:
       ORCH_PHASE_WALL_CLOCK_LIMIT_SEC: "300"
       TRUSTGUARD_AGENT_MODE: deterministic
       TRUSTGUARD_EXECUTOR_MODE: inline
+      XDR_BASE_URL: http://host.docker.internal:8443
+      XDR_AK: test_ak_0001
+      XDR_SK: test_sk_0001_secret
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai_compat}
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://localhost:11434/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL_ID: ${LLM_MODEL_ID:-gpt-4o-mini}
     env_file: *optional-env-files
     volumes:
       - ./skills:/app/skills:ro

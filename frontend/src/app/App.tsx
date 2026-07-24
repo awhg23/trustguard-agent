@@ -64,6 +64,8 @@ const VulnsPage = lazy(reloadOnChunkError(() => import("@/features/vulns/VulnsPa
 const BatchPage = lazy(reloadOnChunkError(() => import("@/features/batch/BatchPage")));
 const DashboardPage = lazy(reloadOnChunkError(() => import("@/features/dashboard/DashboardPage")));
 const AuditPage = lazy(reloadOnChunkError(() => import("@/features/audit/AuditPage")));
+const TriagePage = lazy(reloadOnChunkError(() => import("@/features/triage/TriagePage")));
+const TriageDetailPage = lazy(reloadOnChunkError(() => import("@/features/triage/TriageDetailPage")));
 import { AppSessionProvider } from "@/shared/context/AppSessionContext";
 import { SENTINEL_ORBIT_TASKS_KEY, ORBIT_TASKS_UPDATED_EVENT, type StoredOrbitTask } from "@/shared/constants/orbitTasksStorage";
 
@@ -195,6 +197,8 @@ const App = () => {
                 <Route path="/stats" element={<StatsPage />} />
                 <Route path="/vulns" element={<VulnsPage />} />
                 <Route path="/batch" element={<BatchPage />} />
+                <Route path="/triage" element={<TriagePage />} />
+                <Route path="/triage/:taskId" element={<TriageDetailPage />} />
                 <Route path="/dashboard" element={<DashboardPage />} />
                 <Route path="/audit" element={<AuditPage />} />
                 <Route path="/testbench" element={<Navigate to="/tasks" replace />} />
