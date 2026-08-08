@@ -279,7 +279,7 @@ async def collect_evidence(state: TriageState) -> TriageState:
         state["related_incidents"] = incidents if isinstance(incidents, list) else []
         # 获取每个 incident 的 proof
         for inc in state["related_incidents"][:5]:  # 最多取 5 个
-            iid = str(inc.get("uuid") or inc.get("id", ""))
+            iid = str(inc.get("uuid") or inc.get("uuId") or inc.get("id", ""))
             if not iid:
                 continue
             try:
@@ -714,7 +714,7 @@ async def persist_result(state: TriageState) -> TriageState:
             {"source": "proof", "uuid": state["alert_uuid"], "field": "proof", "value_summary": _summarize_proof(state["alert_proof"])}
         )
     for inc in state.get("related_incidents") or []:
-        eid = str(inc.get("uuid") or inc.get("id", ""))
+        eid = str(inc.get("uuid") or inc.get("uuId") or inc.get("id", ""))
         if eid:
             evidence_refs.append(
                 {"source": "incident", "uuid": eid, "field": "", "value_summary": str(inc.get("title") or inc.get("name", "") or "")[:200]}
@@ -732,7 +732,7 @@ async def persist_result(state: TriageState) -> TriageState:
 
     # related incidents
     related_incidents = [
-        str(inc.get("uuid") or inc.get("id", ""))
+        str(inc.get("uuid") or inc.get("uuId") or inc.get("id", ""))
         for inc in (state.get("related_incidents") or [])
     ]
 

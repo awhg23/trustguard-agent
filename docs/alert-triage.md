@@ -33,16 +33,22 @@ Orchestrator (Workflow Engine)
 - **RAG MCP 降级**: MCP 关闭、超时、契约不匹配或无命中时继续基于 XDR 原始证据研判，不阻塞流程
 - **LLM 输出解析失败**: 兜底为 `insufficient_evidence`，不抛出异常
 - **所有路径可追踪**: 每个节点产生 Trace Event
+- **活动任务幂等**: 同一告警已有 `PENDING/RUNNING` 任务时返回已有任务，不重复创建
+- **执行去重**: Gateway runner 和 Orchestrator 逐任务锁共同防止单进程并发重复执行
+- **异常恢复**: Gateway 启动时重新调度 `PENDING/RUNNING` 任务；Orchestrator 从 Evidence Context 恢复状态并重跑工作流，默认最多尝试 3 次
+
+当前恢复粒度是整个告警研判工作流，不是从中断节点续跑。多实例部署仍需要数据库级分布式锁。
 
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `XDR_BASE_URL` | `http://localhost:18900` | XDR API 地址 |
-| `XDR_API_KEY` | (空) | XDR API 认证密钥 |
-| `XDR_SIGN_SECRET` | (空) | HMAC-SHA256 签名密钥 |
+| `XDR_BASE_URL` | `http://localhost:8443` | XDR API/Mock 地址 |
+| `XDR_AK` | (空) | Sangfor SDK Access Key |
+| `XDR_SK` | (空) | Sangfor SDK Secret Key |
 | `XDR_TIMEOUT` | `30.0` | XDR 请求超时 |
 | `XDR_MAX_RETRIES` | `2` | XDR 重试次数 |
+| `ALERT_TRIAGE_MAX_ATTEMPTS` | `3` | 工作流异常恢复的最大执行次数 |
 | `KNOWLEDGE_MCP_ENABLED` | `false` | 是否启用 trustguard-rag MCP |
 | `KNOWLEDGE_MCP_URL` | `http://host.docker.internal:18201/mcp` | MCP 服务地址 |
 | `KNOWLEDGE_MCP_ACCESS_TOKEN` | 空 | 部署环境注入的短期访问令牌 |
@@ -52,8 +58,12 @@ Orchestrator (Workflow Engine)
 ### 创建研判任务
 ```
 POST /api/v1/alert-triage/tasks
-{"alert_uuid": "alert-xxx", "enable_rag": true}
+{"alertUuid": "alert-xxx", "enableRag": true}
 ```
+
+`enable_rag`、`enableRag` 和兼容字段 `ragEnabled` 均可由 Gateway 接收；前端统一发送 `enableRag`。
+
+同一 `alertUuid` 已存在活动任务时，接口返回该任务，不再创建第二条任务记录。终态任务不影响后续重新研判。
 
 ### 运行研判
 ```
@@ -78,14 +88,15 @@ GET /api/v1/alert-triage/tasks/{task_id}/report
 ## 运行测试
 
 ```bash
-# Schema 模型测试
-PYTHONPATH=orchestrator/app pytest tests/unit/alert_triage/test_triage_schema_unit.py -v
+PYTHONPATH=orchestrator:orchestrator/app \
+  uv run --project orchestrator --with pytest --with pytest-asyncio \
+  python -m pytest -q -c tests/pytest.ini \
+  tests/unit/alert_triage \
+  tests/unit/orchestrator/api/test_alert_triage_persistence_unit.py
 
-# 图节点测试
-PYTHONPATH=orchestrator/app pytest tests/unit/alert_triage/test_graph_nodes_unit.py -v --asyncio-mode=auto
-
-# XDR 客户端测试
-PYTHONPATH=orchestrator/app pytest tests/unit/alert_triage/test_xdr_client_unit.py -v --asyncio-mode=auto
+uv run --project gateway --with pytest --with pytest-asyncio \
+  python -m pytest -q -c tests/pytest.ini \
+  tests/unit/gateway/test_alert_triage_api_unit.py
 ```
 
 ## 完成情况
@@ -93,7 +104,7 @@ PYTHONPATH=orchestrator/app pytest tests/unit/alert_triage/test_xdr_client_unit.
 [✅] Agent 查询告警/proof/事件/资产/白名单
 [✅] Agent 通过 trustguard-rag MCP 检索并保留 citation
 [✅] 结构化 Schema (Pydantic)
-[⚠️] 研判过程写入 Trace 和 Evidence                   ← Trace 有，Evidence 缺
+[✅] 任务状态和最终结果写入 Trace/Evidence Context
 [✅] 不暴露 ground truth
 [✅] 证据不足输出 insufficient_evidence
 [✅] RAG 不可用可降级
@@ -102,4 +113,5 @@ PYTHONPATH=orchestrator/app pytest tests/unit/alert_triage/test_xdr_client_unit.
 [❌] 现有 Agent 冒烟测试不回归                         ← 未执行
 [✅] Docker Compose 配置通过
 [✅] 前端/API 可查看研判报告
-[❌] README/docs 补充说明
+[✅] 告警研判文档与环境变量说明
+[⚠️] 单进程幂等与启动恢复                             ← 已完成；多实例分布式锁待补

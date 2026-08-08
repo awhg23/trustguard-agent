@@ -102,13 +102,14 @@ class TestCollectEvidence:
              patch("clients.xdr_client.get_incident_proof", new_callable=AsyncMock) as mock_iproof:
             mock_proof.return_value = {"cmd": "powershell"}
             mock_assets.return_value = [{"hostname": "win-pc"}]
-            mock_incidents.return_value = [{"uuid": "inc-1"}]
+            mock_incidents.return_value = [{"uuId": "inc-1"}]
             mock_iproof.return_value = {"note": "test"}
             result = await collect_evidence(state)
             assert result["status"] == "RUNNING"
             assert result["alert_proof"] == {"cmd": "powershell"}
             assert len(result["assets"]) == 1
             assert len(result["related_incidents"]) == 1
+            mock_iproof.assert_awaited_once_with("inc-1")
 
     @pytest.mark.asyncio
     async def test_proof_missing_adds_to_missing_evidence(self):

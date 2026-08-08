@@ -1,121 +1,136 @@
-"""XDR Client 单元测试。
-
-覆盖：签名生成、错误处理、脱敏。
-"""
+"""XDR client contract tests for the Sangfor SDK signing implementation."""
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "orchestrator"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "orchestrator" / "app"))
-
-import os
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from clients.xdr_client import (
-    XDRClientError,
-    _generate_xdr_signature,
-    _build_xdr_headers,
-    _redact_headers,
-    get_alert,
-    get_alert_proof,
-    match_whitelist,
-    list_incidents,
-    get_assets,
-    health_check,
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "orchestrator"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "orchestrator" / "app"))
+
+from clients import xdr_client as xdrmod
+
+
+def test_sdk_sign_builds_authorization_header_from_ak_sk():
+    with patch.multiple(
+        xdrmod,
+        XDR_BASE_URL="http://xdr.test:8443",
+        XDR_AK="test-ak",
+        XDR_SK="test-sk",
+    ):
+        headers = xdrmod._sdk_sign(
+            "POST",
+            "/api/xdr/v1/alerts/list",
+            body=b'{"page":1}',
+        )
+
+    assert headers["sdk-host"] == "xdr.test:8443"
+    assert headers["sdk-content-type"] == "application/json"
+    assert headers["Content-Type"] == "application/json"
+    assert re.match(r"^\d{8}T\d{6}Z$", headers["sign-date"])
+    assert "Access=test-ak" in headers["Authorization"]
+    assert "SignedHeaders=sdk-content-type;sdk-host;sign-date" in headers["Authorization"]
+    assert re.search(r"Signature=[0-9A-F]{64}$", headers["Authorization"])
+
+
+def test_sdk_sign_without_credentials_uses_unsigned_json_request():
+    with patch.multiple(xdrmod, XDR_AK="", XDR_SK=""):
+        headers = xdrmod._sdk_sign("GET", "/health")
+
+    assert headers == {"Content-Type": "application/json"}
+
+
+def test_redact_headers_hides_authorization():
+    headers = {
+        "Authorization": "algorithm=HMAC-SHA256, Access=test-ak, Signature=secret",
+        "Content-Type": "application/json",
+    }
+
+    redacted = xdrmod._redact_headers(headers)
+
+    assert redacted["Authorization"] == "***REDACTED***"
+    assert redacted["Content-Type"] == "application/json"
+
+
+def test_xdr_client_error_preserves_status_and_body():
+    err = xdrmod.XDRClientError("test", status_code=404, body='{"msg":"not found"}')
+
+    assert str(err) == "test"
+    assert err.status_code == 404
+    assert err.body == '{"msg":"not found"}'
+
+
+@pytest.mark.asyncio
+async def test_get_alert_uses_list_contract_and_normalizes_items():
+    alert = {"uuid": "alert-1", "name": "test alert", "severity": "high"}
+    with patch.object(xdrmod, "_xdr_request", new_callable=AsyncMock) as request:
+        request.return_value = {"data": {"items": [alert]}}
+
+        result = await xdrmod.get_alert("alert-1")
+
+    assert result == alert
+    request.assert_awaited_once_with(
+        "POST",
+        "/api/xdr/v1/alerts/list",
+        json_body={"uuIds": ["alert-1"], "page": 1, "page_size": 1},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call", "path", "item_key"),
+    [
+        (xdrmod.list_incidents, "/api/xdr/v1/incidents/list", "incidents"),
+        (xdrmod.get_assets, "/api/xdr/v1/assets/list", "assets"),
+        (xdrmod.match_whitelist, "/api/xdr/v1/whitelists/list", "matches"),
+    ],
 )
+async def test_list_contracts_normalize_nested_items(call, path, item_key):
+    item = {"uuid": f"{item_key}-1"}
+    with patch.object(xdrmod, "_xdr_request", new_callable=AsyncMock) as request:
+        request.return_value = {"data": {item_key: [item]}}
+
+        result = await call({"page": 1})
+
+    assert result == [item]
+    request.assert_awaited_once_with("POST", path, json_body={"page": 1})
 
 
-class TestXDRSignature:
-    def test_signature_with_secret(self):
-        with patch.dict(os.environ, {"XDR_SIGN_SECRET": "test-secret"}):
-            # Need to re-import to pick up env
-            import importlib
-            import clients.xdr_client as xdrmod
-            importlib.reload(xdrmod)
-            sig = xdrmod._generate_xdr_signature("GET", "/api/test", "12345", "abc", "")
-            assert isinstance(sig, str)
-            assert len(sig) == 64  # HMAC-SHA256 hex
+@pytest.mark.asyncio
+async def test_proof_contracts_use_expected_resource_paths():
+    with patch.object(xdrmod, "_xdr_request", new_callable=AsyncMock) as request:
+        request.side_effect = [{"proof": "alert"}, {"proof": "incident"}]
 
-    def test_signature_without_secret(self):
-        with patch.dict(os.environ, {"XDR_SIGN_SECRET": ""}):
-            import importlib
-            import clients.xdr_client as xdrmod
-            importlib.reload(xdrmod)
-            sig = xdrmod._generate_xdr_signature("GET", "/api/test", "12345", "abc", "")
-            assert sig == ""
+        alert_proof = await xdrmod.get_alert_proof("alert-1")
+        incident_proof = await xdrmod.get_incident_proof("incident-1")
 
-
-class TestHeaders:
-    def test_headers_include_signature_and_api_key(self):
-        with patch.dict(os.environ, {"XDR_SIGN_SECRET": "sec", "XDR_API_KEY": "key123"}):
-            import importlib
-            import clients.xdr_client as xdrmod
-            importlib.reload(xdrmod)
-            headers = xdrmod._build_xdr_headers("POST", "/api/test", '{"key":"value"}')
-            assert "X-Timestamp" in headers
-            assert "X-Nonce" in headers
-            assert "X-Signature" in headers
-            assert "X-API-Key" in headers
-            assert headers["X-API-Key"] == "key123"
+    assert alert_proof == {"proof": "alert"}
+    assert incident_proof == {"proof": "incident"}
+    assert request.await_args_list[0].args == (
+        "GET",
+        "/api/xdr/v1/alerts/alert-1/proof",
+    )
+    assert request.await_args_list[1].args == (
+        "GET",
+        "/api/xdr/v1/incidents/incident-1/proof",
+    )
 
 
-class TestRedaction:
-    def test_redact_headers(self):
-        headers = {
-            "X-Signature": "abc123def456",
-            "X-API-Key": "sk-secret-key",
-            "Content-Type": "application/json",
-        }
-        redacted = _redact_headers(headers)
-        assert redacted["X-Signature"] == "***REDACTED***"
-        assert redacted["X-API-Key"] == "***REDACTED***"
-        assert redacted["Content-Type"] == "application/json"
+@pytest.mark.asyncio
+async def test_get_alert_propagates_list_authentication_error():
+    with patch.object(xdrmod, "_xdr_request", new_callable=AsyncMock) as request:
+        request.side_effect = xdrmod.XDRClientError("unauthorized", status_code=401)
+
+        with pytest.raises(xdrmod.XDRClientError, match="unauthorized"):
+            await xdrmod.get_alert("alert-1")
 
 
-class TestErrorHandling:
-    def test_xdr_client_error(self):
-        err = XDRClientError("test error", status_code=500)
-        assert str(err) == "test error"
-        assert err.status_code == 500
-        assert err.body is None
-
-    def test_xdr_client_error_with_body(self):
-        err = XDRClientError("test", status_code=404, body='{"msg":"not found"}')
-        assert err.status_code == 404
-
-
-class TestClientCalls:
-    @pytest.mark.asyncio
-    async def test_get_alert(self):
-        mock_resp = {"uuid": "alert-1", "name": "test alert", "severity": "high"}
-        with patch("clients.xdr_client._xdr_request", new_callable=AsyncMock) as mock_req:
-            mock_req.return_value = mock_resp
-            result = await get_alert("alert-1")
-            assert result == mock_resp
-
-    @pytest.mark.asyncio
-    async def test_get_alert_not_found(self):
-        with patch("clients.xdr_client._xdr_request", new_callable=AsyncMock) as mock_req:
-            mock_req.side_effect = XDRClientError("not found", status_code=404)
-            with pytest.raises(XDRClientError):
-                await get_alert("nonexistent")
-
-    @pytest.mark.asyncio
-    async def test_match_whitelist(self):
-        mock_matches = [{"id": "wl-1", "rule_id": "r1", "name": "asset inventory"}]
-        with patch("clients.xdr_client._xdr_request", new_callable=AsyncMock) as mock_req:
-            mock_req.return_value = mock_matches
-            result = await match_whitelist({"alert_uuid": "alert-1"})
-            assert result == mock_matches
-
-    @pytest.mark.asyncio
-    async def test_health_check_ok(self):
-        with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
-            mock_get.return_value.status_code = 200
-            mock_get.return_value.is_success = True
-            result = await health_check()
-            assert result is True
+@pytest.mark.asyncio
+async def test_health_check_reports_reachable_mock():
+    response = AsyncMock()
+    response.status_code = 200
+    with patch("httpx.AsyncClient.get", new_callable=AsyncMock, return_value=response):
+        assert await xdrmod.health_check() is True

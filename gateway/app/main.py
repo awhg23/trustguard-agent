@@ -9,6 +9,7 @@ import re
 import sys
 import uuid
 from collections import Counter, OrderedDict
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
@@ -46,7 +47,20 @@ START_TIME = datetime.now(timezone.utc)
 PHASE_ORDER = ["RECON", "THREAT_MODEL", "VULN_SCAN", "EXPLOIT", "REPORT", "DONE"]
 STATUS_VALUES = ["PENDING", "RUNNING", "PAUSED", "DONE", "FAILED", "CANCELLED"]
 
-app = FastAPI(title="TrustGuard Gateway", version="1.0.0")
+@asynccontextmanager
+async def _gateway_lifespan(_: FastAPI):
+    try:
+        await _recover_alert_triage_tasks()
+    except Exception:
+        log.exception("alert triage startup recovery failed")
+    yield
+
+
+app = FastAPI(
+    title="TrustGuard Gateway",
+    version="1.0.0",
+    lifespan=_gateway_lifespan,
+)
 app.include_router(knowledge_router)
 
 
@@ -170,7 +184,12 @@ def _triage_task_to_api(state: dict[str, Any] | None, row: dict[str, Any] | None
         value = state.get(name)
         return result.get(name, default) if value is None else value
 
-    status = str(state.get("status") or row.get("status") or "PENDING").upper()
+    state_status = str(state.get("status") or "").upper()
+    row_status = str(row.get("status") or "").upper()
+    if row_status in ("DONE", "FAILED") and state_status in ("", "PENDING", "RUNNING"):
+        status = row_status
+    else:
+        status = state_status or row_status or "PENDING"
     if status not in STATUS_VALUES:
         status = "FAILED"
     confidence_value = from_state("confidence")
@@ -215,8 +234,8 @@ def _triage_task_to_api(state: dict[str, Any] | None, row: dict[str, Any] | None
         "matchedWhitelists": raw_whitelists,
         "relatedIncidents": [
             {
-                "uuId": item.get("uuid") or item.get("id") or "",
-                "name": item.get("name") or item.get("title") or item.get("uuid") or item.get("id") or "",
+                "uuId": item.get("uuid") or item.get("uuId") or item.get("id") or "",
+                "name": item.get("name") or item.get("title") or item.get("uuid") or item.get("uuId") or item.get("id") or "",
                 "severity": _triage_severity(item.get("severity")),
             }
             for item in raw_incidents if isinstance(item, dict)
@@ -262,13 +281,104 @@ async def _get_alert_triage_state(task_id: str) -> dict[str, Any] | None:
 
 async def _run_alert_triage_in_background(task_id: str) -> None:
     """Run the long-lived workflow after the create response has returned."""
-    try:
-        _execute("UPDATE tg_task SET status = 'RUNNING', updated_at = NOW() WHERE task_id = %s", (task_id,))
-        result = await _orch("POST", f"{ORCH_ALERT_TRIAGE_PATH}/tasks/{task_id}/run", timeout=300.0)
-        _sync_task_state(task_id, result if isinstance(result, dict) else None)
-    except Exception:
-        log.exception("alert triage background run failed task_id=%s", task_id)
-        _execute("UPDATE tg_task SET status = 'FAILED', updated_at = NOW() WHERE task_id = %s", (task_id,))
+    _execute("UPDATE tg_task SET status = 'RUNNING', updated_at = NOW() WHERE task_id = %s", (task_id,))
+    last_error: Exception | None = None
+    for attempt in range(2):
+        try:
+            result = await _orch(
+                "POST",
+                f"{ORCH_ALERT_TRIAGE_PATH}/tasks/{task_id}/run",
+                timeout=300.0,
+            )
+            _sync_task_state(task_id, result if isinstance(result, dict) else None)
+            return
+        except Exception as exc:
+            last_error = exc
+            log.warning(
+                "alert triage background run attempt=%s failed task_id=%s: %s",
+                attempt + 1,
+                task_id,
+                exc,
+            )
+            state = await _get_alert_triage_state(task_id)
+            if state and str(state.get("status") or "").upper() in ("DONE", "FAILED"):
+                _sync_task_state(task_id, state)
+                return
+            if attempt == 0:
+                await asyncio.sleep(1.0)
+
+    log.error(
+        "alert triage background run exhausted retries task_id=%s: %s",
+        task_id,
+        last_error,
+    )
+    _execute("UPDATE tg_task SET status = 'FAILED', updated_at = NOW() WHERE task_id = %s", (task_id,))
+
+
+_alert_triage_background_tasks: dict[str, asyncio.Task[None]] = {}
+_alert_triage_create_locks: dict[str, asyncio.Lock] = {}
+
+
+def _alert_triage_create_lock(alert_uuid: str) -> asyncio.Lock:
+    lock = _alert_triage_create_locks.get(alert_uuid)
+    if lock is None:
+        lock = asyncio.Lock()
+        _alert_triage_create_locks[alert_uuid] = lock
+    return lock
+
+
+def _schedule_alert_triage_run(task_id: str) -> bool:
+    """Schedule at most one Gateway runner for a triage task in this process."""
+    existing = _alert_triage_background_tasks.get(task_id)
+    if existing is not None and not existing.done():
+        return False
+
+    task = asyncio.create_task(_run_alert_triage_in_background(task_id))
+    _alert_triage_background_tasks[task_id] = task
+
+    def _forget(completed: asyncio.Task[None]) -> None:
+        if _alert_triage_background_tasks.get(task_id) is completed:
+            _alert_triage_background_tasks.pop(task_id, None)
+
+    task.add_done_callback(_forget)
+    return True
+
+
+def _find_active_alert_triage_task(alert_uuid: str) -> dict[str, Any] | None:
+    rows = _query(
+        """
+        SELECT task_id, name, target, status, created_at, updated_at
+        FROM tg_task
+        WHERE task_id LIKE 'at-%%'
+          AND target = %s
+          AND status IN ('PENDING', 'RUNNING')
+        ORDER BY created_at DESC
+        LIMIT 1
+        """,
+        (alert_uuid,),
+    )
+    return rows[0] if rows else None
+
+
+async def _recover_alert_triage_tasks() -> int:
+    """Reschedule tasks interrupted while PENDING/RUNNING after Gateway restart."""
+    rows = _query(
+        """
+        SELECT task_id
+        FROM tg_task
+        WHERE task_id LIKE 'at-%%' AND status IN ('PENDING', 'RUNNING')
+        ORDER BY updated_at ASC
+        LIMIT 100
+        """
+    )
+    scheduled = 0
+    for row in rows:
+        task_id = str(row.get("task_id") or "")
+        if task_id and _schedule_alert_triage_run(task_id):
+            scheduled += 1
+    if scheduled:
+        log.info("recovered %s pending/running alert triage tasks", scheduled)
+    return scheduled
 
 
 async def _orch(method: str, path: str, *, json_body: Any = None, params: dict[str, Any] | None = None, headers: dict[str, str] | None = None, timeout: float = 30.0) -> Any:
@@ -1530,13 +1640,22 @@ class CreateAlertTriageRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
     alert_uuid: str = Field(min_length=1, validation_alias=AliasChoices("alert_uuid", "alertUuid"))
     scenario_id: str | None = Field(default=None, validation_alias=AliasChoices("scenario_id", "scenarioId"))
-    enable_rag: bool = Field(default=True, validation_alias=AliasChoices("enable_rag", "enableRag"))
+    enable_rag: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("enable_rag", "enableRag", "ragEnabled"),
+    )
     strategy_params: dict[str, Any] | None = Field(default=None, validation_alias=AliasChoices("strategy_params", "strategyParams"))
     caller_notes: str | None = Field(default=None, validation_alias=AliasChoices("caller_notes", "callerNotes"))
 
 
-@app.post("/api/v1/alert-triage/tasks")
-async def create_alert_triage_task(req: CreateAlertTriageRequest) -> dict[str, Any]:
+async def _create_alert_triage_task_locked(req: CreateAlertTriageRequest) -> dict[str, Any]:
+    active = _find_active_alert_triage_task(req.alert_uuid)
+    if active is not None:
+        existing_task_id = str(active.get("task_id") or "")
+        state = await _get_alert_triage_state(existing_task_id)
+        _schedule_alert_triage_run(existing_task_id)
+        return ok(_triage_task_to_api(state, active))
+
     task_id = "at-" + uuid.uuid4().hex
     _execute(
         """
@@ -1563,13 +1682,20 @@ async def create_alert_triage_task(req: CreateAlertTriageRequest) -> dict[str, A
 
     # The graph may include XDR retries and an LLM request.  Do not keep the
     # browser request open while it runs; the task is visible and pollable now.
-    asyncio.create_task(_run_alert_triage_in_background(task_id))
+    _schedule_alert_triage_run(task_id)
     return ok(_triage_task_to_api({
         "task_id": task_id,
         "alert_uuid": req.alert_uuid,
         "status": "PENDING",
         "enable_rag": req.enable_rag,
     }, _get_task_row(task_id)))
+
+
+@app.post("/api/v1/alert-triage/tasks")
+async def create_alert_triage_task(req: CreateAlertTriageRequest) -> dict[str, Any]:
+    async with _alert_triage_create_lock(req.alert_uuid):
+        return await _create_alert_triage_task_locked(req)
+
 
 @app.get("/api/v1/alert-triage/tasks")
 async def list_alert_triage_tasks(limit: int = 50) -> dict[str, Any]:
@@ -1608,13 +1734,20 @@ async def run_alert_triage_task(task_id: str) -> dict[str, Any]:
     row = _get_task_row(task_id)
     if not row:
         return fail("任务不存在", code="NOT_FOUND", data={"taskId": task_id})
-    try:
-        result = await _orch("POST", f"{ORCH_ALERT_TRIAGE_PATH}/tasks/{task_id}/run", timeout=120.0)
-        _sync_task_state(task_id, result)
-        return ok(_triage_task_to_api(result if isinstance(result, dict) else None, _get_task_row(task_id) or row))
-    except Exception as exc:
-        log.warning("alert triage run failed task_id=%s: %s", task_id, exc)
-        return fail(f"研判执行失败: {exc}", code="ORCHESTRATOR_ERROR")
+    state = await _get_alert_triage_state(task_id)
+    if state and str(state.get("status") or "").upper() == "DONE":
+        _sync_task_state(task_id, state)
+        return ok(_triage_task_to_api(state, _get_task_row(task_id) or row))
+
+    scheduled = _schedule_alert_triage_run(task_id)
+    if scheduled:
+        _execute("UPDATE tg_task SET status = 'PENDING', updated_at = NOW() WHERE task_id = %s", (task_id,))
+    response_state = {
+        **(state or {}),
+        "task_id": task_id,
+        "status": "PENDING" if scheduled else str((state or {}).get("status") or row.get("status") or "PENDING"),
+    }
+    return ok(_triage_task_to_api(response_state, _get_task_row(task_id) or row))
 
 
 @app.get("/api/v1/alert-triage/tasks/{task_id}/events")

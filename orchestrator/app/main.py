@@ -2016,7 +2016,19 @@ if __name__ == "__main__":
 
 # Alert Triage in-memory store
 _alert_triage_results: dict[str, dict[str, Any]] = {}
+_alert_triage_run_locks: dict[str, asyncio.Lock] = {}
 _ALERT_TRIAGE_CONTEXT_KEY = "alert_triage"
+_ALERT_TRIAGE_MAX_ATTEMPTS = max(
+    1, int(os.getenv("ALERT_TRIAGE_MAX_ATTEMPTS", "3") or "3")
+)
+
+
+def _alert_triage_run_lock(task_id: str) -> asyncio.Lock:
+    lock = _alert_triage_run_locks.get(task_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _alert_triage_run_locks[task_id] = lock
+    return lock
 
 
 async def _persist_alert_triage_task(task_data: dict[str, Any]) -> None:
@@ -2054,6 +2066,14 @@ class _AlertTriageCreatePayload(BaseModel):
 @app.post("/v1/orchestrator/alert-triage/tasks")
 async def alert_triage_create_task(payload: _AlertTriageCreatePayload) -> dict[str, Any]:
     task_id = payload.task_id
+    existing = _alert_triage_results.get(task_id)
+    if existing is None:
+        existing = await _load_persisted_alert_triage_task(task_id)
+    if existing is not None:
+        _alert_triage_results[task_id] = existing
+        return existing
+
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     _alert_triage_results[task_id] = {
         "task_id": task_id,
         "alert_uuid": payload.alert_uuid,
@@ -2062,7 +2082,10 @@ async def alert_triage_create_task(payload: _AlertTriageCreatePayload) -> dict[s
         "strategy_params": payload.strategy_params,
         "caller_notes": payload.caller_notes,
         "status": "PENDING",
-        "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "attempt_count": 0,
+        "recovery_count": 0,
+        "created_at": now,
+        "updated_at": now,
     }
     await _persist_alert_triage_task(_alert_triage_results[task_id])
     logger.info("alert triage task created task_id=%s alert_uuid=%s", task_id, payload.alert_uuid)
@@ -2090,25 +2113,66 @@ async def alert_triage_run_task(task_id: str) -> dict[str, Any]:
     if task_id not in _alert_triage_results:
         raise HTTPException(status_code=404, detail=f"alert triage task not found: {task_id}")
 
-    task_data = _alert_triage_results[task_id]
-    task_data["status"] = "RUNNING"
-    await _persist_alert_triage_task(task_data)
+    lock = _alert_triage_run_lock(task_id)
+    waited_for_active_run = lock.locked()
+    async with lock:
+        task_data = _alert_triage_results[task_id]
+        current_status = str(task_data.get("status") or "PENDING").upper()
 
-    try:
-        result = await run_alert_triage(task_data)
-        _alert_triage_results[task_id] = {
-            **task_data,
-            **result,
-            "status": result.get("status", "FAILED"),
-        }
-        await _persist_alert_triage_task(_alert_triage_results[task_id])
-        return _alert_triage_results[task_id]
-    except Exception as exc:
-        logger.exception("alert triage run failed task_id=%s", task_id)
-        _alert_triage_results[task_id] = {
-            **task_data,
-            "status": "FAILED",
-            "error": str(exc),
-        }
+        # A concurrent duplicate waits for the first execution and then receives
+        # its terminal state instead of triggering a second workflow run.
+        if waited_for_active_run or current_status == "DONE":
+            return task_data
+
+        attempt_count = int(task_data.get("attempt_count") or 0)
+        if attempt_count >= _ALERT_TRIAGE_MAX_ATTEMPTS:
+            now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            task_data.update(
+                status="FAILED",
+                error="ALERT_TRIAGE_MAX_ATTEMPTS_EXCEEDED",
+                finished_at=task_data.get("finished_at") or now,
+                updated_at=now,
+            )
+            await _persist_alert_triage_task(task_data)
+            return task_data
+
+        recovering = current_status == "RUNNING"
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        task_data.update(
+            status="RUNNING",
+            error=None,
+            finished_at="",
+            started_at=now,
+            updated_at=now,
+            attempt_count=attempt_count + 1,
+        )
+        if recovering:
+            task_data["recovery_count"] = int(task_data.get("recovery_count") or 0) + 1
+            task_data["recovered_from_status"] = "RUNNING"
+        await _persist_alert_triage_task(task_data)
+
+        try:
+            result = await run_alert_triage(task_data)
+            finished_at = result.get("finished_at")
+            if not finished_at and str(result.get("status") or "").upper() in ("DONE", "FAILED"):
+                finished_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            _alert_triage_results[task_id] = {
+                **task_data,
+                **result,
+                "status": result.get("status", "FAILED"),
+                "finished_at": finished_at or "",
+                "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            }
+        except Exception as exc:
+            logger.exception("alert triage run failed task_id=%s", task_id)
+            failed_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            _alert_triage_results[task_id] = {
+                **task_data,
+                "status": "FAILED",
+                "error": str(exc),
+                "finished_at": failed_at,
+                "updated_at": failed_at,
+            }
+
         await _persist_alert_triage_task(_alert_triage_results[task_id])
         return _alert_triage_results[task_id]
